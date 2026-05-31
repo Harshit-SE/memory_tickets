@@ -6,6 +6,10 @@ import 'package:intl/intl.dart';
 import 'dart:convert';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'dart:ui' as ui;
+import 'dart:typed_data';
+import 'package:flutter/rendering.dart';
+import 'package:gal/gal.dart';
 
 // ══════════════════════════════════════════════════════════
 //  APP ENTRY
@@ -16,7 +20,7 @@ void main() => runApp(const MemoryTicketApp());
 class TicketData {
   final String imagePath;
   final DateTime captureDate;
-  final String caption; // Restored from Phase 4
+  final String caption;
 
   TicketData({
     required this.imagePath,
@@ -24,14 +28,12 @@ class TicketData {
     required this.caption,
   });
 
-  // Convert to json for storage
   Map<String, dynamic> toJson() => {
     'imagePath': imagePath,
     'captureDate': captureDate.toIso8601String(),
     'caption': caption,
   };
 
-  // Create form Json when Loading the app
   factory TicketData.fromJson(Map<String, dynamic> json) => TicketData(
     imagePath: json['imagePath'],
     captureDate: DateTime.parse(json['captureDate']),
@@ -99,6 +101,37 @@ class _TicketFeedScreenState extends State<TicketFeedScreen> {
     await prefs.setString('saved_tickets', encoded);
   }
 
+  // --- DELETE LOGIC ---
+  Future<void> _deleteTicket(int index) async {
+    final ticket = _archives[index];
+
+    try {
+      final file = File(ticket.imagePath);
+      if (await file.exists()) {
+        await file.delete();
+      }
+
+      setState(() {
+        _archives.removeAt(index);
+      });
+
+      await _saveArchives();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Ticket shredded.', style: TextStyle(fontWeight: FontWeight.bold)),
+            backgroundColor: Colors.redAccent,
+            behavior: SnackBarBehavior.floating,
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint("Error deleting ticket: $e");
+    }
+  }
+
   Future<void> _captureMemory() async {
     try {
       final XFile? photo = await _picker.pickImage(
@@ -107,7 +140,6 @@ class _TicketFeedScreenState extends State<TicketFeedScreen> {
       );
 
       if (photo != null) {
-        // Restored Caption Dialog Logic
         TextEditingController captionController = TextEditingController();
 
         if (!context.mounted) return;
@@ -190,10 +222,29 @@ class _TicketFeedScreenState extends State<TicketFeedScreen> {
         itemCount: _archives.length,
         itemBuilder: (context, index) {
           final ticket = _archives[index];
-          return MemoryTicket(
-            imageFile: File(ticket.imagePath),
-            captureDate: ticket.captureDate,
-            caption: ticket.caption, // Passing the caption to the widget
+
+          // --- SWIPE TO DELETE UI ---
+          return Dismissible(
+            key: Key(ticket.captureDate.toIso8601String()),
+            direction: DismissDirection.endToStart,
+            background: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+              decoration: BoxDecoration(
+                color: Colors.red.shade400,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              alignment: Alignment.centerRight,
+              padding: const EdgeInsets.only(right: 32.0),
+              child: const Icon(Icons.delete_outline, color: Colors.white, size: 32),
+            ),
+            onDismissed: (direction) {
+              _deleteTicket(index);
+            },
+            child: MemoryTicket(
+              imageFile: File(ticket.imagePath),
+              captureDate: ticket.captureDate,
+              caption: ticket.caption,
+            ),
           );
         },
       ),
@@ -317,13 +368,13 @@ class _BarcodePainter extends CustomPainter {
 }
 
 // ══════════════════════════════════════════════════════════
-//  MemoryTicket
+//  MemoryTicket (With Save to Gallery Feature)
 // ══════════════════════════════════════════════════════════
 
-class MemoryTicket extends StatelessWidget {
+class MemoryTicket extends StatefulWidget {
   final File imageFile;
   final DateTime captureDate;
-  final String caption; // Added back to widget
+  final String caption;
 
   const MemoryTicket({
     super.key,
@@ -332,88 +383,138 @@ class MemoryTicket extends StatelessWidget {
     required this.caption,
   });
 
-  static const Color _bg    = Color(0xFFF5F1EC);
-  static const Color _ink   = Color(0xFF2C363F);
+  @override
+  State<MemoryTicket> createState() => _MemoryTicketState();
+}
+
+class _MemoryTicketState extends State<MemoryTicket> {
+  final GlobalKey _ticketKey = GlobalKey();
+  bool _isSaving = false;
+
+  static const Color _bg = Color(0xFFF5F1EC);
+  static const Color _ink = Color(0xFF2C363F);
   static const Color _muted = Color(0xFF9A8F84);
   static const Color _faint = Color(0xFFD0C9BE);
 
   static const double _kFilmH = 20.0;
-  // Increased body height to make room for the caption text
   static const double _kBodyH = 205.0;
   static const double _kPerfH = 14.0;
   static const double _kStubH = 104.0;
 
   String get _ticketId {
-    final ms = captureDate.millisecondsSinceEpoch;
+    final ms = widget.captureDate.millisecondsSinceEpoch;
     final hash = (ms ^ (ms >> 16)).abs() % 99999;
-    return 'MEM·${DateFormat('yyMMdd').format(captureDate)}·${hash.toString().padLeft(5, '0')}';
+    return 'MEM·${DateFormat('yyMMdd').format(widget.captureDate)}·${hash.toString().padLeft(5, '0')}';
   }
 
-  int get _barcodeSeed => captureDate.millisecondsSinceEpoch.abs();
+  int get _barcodeSeed => widget.captureDate.millisecondsSinceEpoch.abs();
 
   String get _seatLabel {
-    final letter = String.fromCharCode(65 + captureDate.millisecondsSinceEpoch % 26);
-    final num = ((captureDate.second % 20) + 1).toString().padLeft(2, '0');
+    final letter = String.fromCharCode(65 + widget.captureDate.millisecondsSinceEpoch % 26);
+    final num = ((widget.captureDate.second % 20) + 1).toString().padLeft(2, '0');
     return '$letter$num';
+  }
+
+  Future<void> _saveToGallery() async {
+    if (_isSaving) return;
+    setState(() => _isSaving = true);
+
+    try {
+      RenderRepaintBoundary boundary = _ticketKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      ui.Image image = await boundary.toImage(pixelRatio: 3.0);
+      ByteData? byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+
+      if (byteData != null) {
+        Uint8List pngBytes = byteData.buffer.asUint8List();
+
+        // The new, ultra-clean saving method
+        await Gal.putImageBytes(pngBytes);
+
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Ticket archived to Gallery!', style: TextStyle(fontWeight: FontWeight.bold)),
+              backgroundColor: Color(0xFF2C363F),
+              behavior: SnackBarBehavior.floating,
+              duration: Duration(seconds: 2),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint("Error saving ticket: $e");
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(builder: (context, outer) {
-      final double ticketW = outer.maxWidth - 48.0;
-      final double imageH  = ticketW * 9.0 / 16.0;
-      final double totalH  = _kFilmH + imageH + _kBodyH + _kPerfH + _kStubH;
+    return GestureDetector(
+      onLongPress: _saveToGallery,
+      child: Opacity(
+        opacity: _isSaving ? 0.7 : 1.0,
+        child: RepaintBoundary(
+          key: _ticketKey,
+          child: LayoutBuilder(builder: (context, outer) {
+            final double ticketW = outer.maxWidth - 48.0;
+            final double imageH = ticketW * 9.0 / 16.0;
+            final double totalH = _kFilmH + imageH + _kBodyH + _kPerfH + _kStubH;
+            final double notchFrac = (_kFilmH + imageH + _kBodyH + _kPerfH / 2.0) / totalH;
 
-      final double notchFrac = (_kFilmH + imageH + _kBodyH + _kPerfH / 2.0) / totalH;
-
-      return Container(
-        margin: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          boxShadow: [
-            BoxShadow(
-              color: const Color(0xFF000000).withOpacity(0.20),
-              blurRadius: 36,
-              spreadRadius: -6,
-              offset: const Offset(0, 16),
-            ),
-            BoxShadow(
-              color: const Color(0xFF000000).withOpacity(0.07),
-              blurRadius: 8,
-              offset: const Offset(0, 2),
-            ),
-          ],
-        ),
-        child: ClipPath(
-          clipper: _TicketShapeClipper(notchFraction: notchFrac),
-          child: Container(
-            color: _bg,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _buildFilmStrip(ticketW),
-                _buildPhotoFrame(),
-                _buildBody(),
-                SizedBox(
-                  height: _kPerfH,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
-                    child: CustomPaint(painter: const _PerforationPainter()),
+            return Container(
+              margin: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: [
+                  BoxShadow(
+                    color: const Color(0xFF000000).withOpacity(0.20),
+                    blurRadius: 36,
+                    spreadRadius: -6,
+                    offset: const Offset(0, 16),
+                  ),
+                  BoxShadow(
+                    color: const Color(0xFF000000).withOpacity(0.07),
+                    blurRadius: 8,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: ClipPath(
+                clipper: _TicketShapeClipper(notchFraction: notchFrac),
+                child: Container(
+                  color: _bg,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildFilmStrip(ticketW),
+                      _buildPhotoFrame(),
+                      _buildBody(),
+                      SizedBox(
+                        height: _kPerfH,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 18),
+                          child: CustomPaint(painter: const _PerforationPainter()),
+                        ),
+                      ),
+                      _buildStub(),
+                    ],
                   ),
                 ),
-                _buildStub(),
-              ],
-            ),
-          ),
+              ),
+            );
+          }),
         ),
-      );
-    });
+      ),
+    );
   }
 
   Widget _buildFilmStrip(double ticketW) {
-    const double holeW  = 10.0;
-    const double holeH  = 6.0;
-    const double gap    = 13.0;
+    const double holeW = 10.0;
+    const double holeH = 6.0;
+    const double gap = 13.0;
     const double sidePad = 8.0;
 
     final int count = ((ticketW - sidePad * 2 + gap) / (holeW + gap)).floor().clamp(1, 28);
@@ -437,14 +538,14 @@ class MemoryTicket extends StatelessWidget {
   }
 
   Widget _buildPhotoFrame() {
-    final frameNum = (captureDate.millisecondsSinceEpoch % 10000).toString().padLeft(4, '0');
+    final frameNum = (widget.captureDate.millisecondsSinceEpoch % 10000).toString().padLeft(4, '0');
 
     return AspectRatio(
       aspectRatio: 16 / 9,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Image.file(imageFile, fit: BoxFit.cover),
+          Image.file(widget.imageFile, fit: BoxFit.cover),
           DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -473,9 +574,9 @@ class MemoryTicket extends StatelessWidget {
   }
 
   Widget _buildBody() {
-    final dateStr = DateFormat('dd MMM yyyy').format(captureDate).toUpperCase();
-    final timeStr = DateFormat('HH : mm').format(captureDate);
-    final dayStr  = DateFormat('EEEE').format(captureDate).toUpperCase();
+    final dateStr = DateFormat('dd MMM yyyy').format(widget.captureDate).toUpperCase();
+    final timeStr = DateFormat('HH : mm').format(widget.captureDate);
+    final dayStr = DateFormat('EEEE').format(widget.captureDate).toUpperCase();
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 14),
@@ -492,9 +593,8 @@ class MemoryTicket extends StatelessWidget {
           ),
           const SizedBox(height: 14),
 
-          // ── The Restored Caption UI ──
           Text(
-            caption.toUpperCase(),
+            widget.caption.toUpperCase(),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
